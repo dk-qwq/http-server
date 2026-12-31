@@ -64,6 +64,29 @@ void test_http_parser_partial_body() {
     EXPECT_TRUE(parsed.content() == "hello");
 }
 
+void test_two_messages_at_every_split() {
+    const std::string first = "POST /a HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nabc";
+    const std::string second = "POST /b HTTP/1.1\r\nHost: localhost\r\ncontent-length: 4\r\n\r\ndefg";
+    const auto wire = first + second;
+    for(std::size_t i = 0; i <= wire.size(); ++i) {
+        HttpParser parser;
+        parser.feed(wire.data(), i);
+        if(i < first.size()) {
+            EXPECT_TRUE(!parser.is_done());
+            parser.feed(wire.data() + i, wire.size() - i);
+        }
+        EXPECT_TRUE(parser.is_done());
+        EXPECT_TRUE(parser.request().content() == "abc");
+        parser.advance();
+        if(i >= first.size() && i < wire.size()) {
+            EXPECT_TRUE(!parser.is_done());
+            parser.feed(wire.data() + i, wire.size() - i);
+        }
+        EXPECT_TRUE(parser.is_done());
+        EXPECT_TRUE(parser.request().content() == "defg");
+    }
+}
+
 void test_http_parser_invalid_start_line() {
     HttpParser parser;
     const std::string bad_request = "INVALID\r\n\r\n";
@@ -175,6 +198,9 @@ void test_http_response_to_string() {
     EXPECT_TRUE(response_str.find("Content-Type: text/plain") != std::string::npos);
     EXPECT_TRUE(response_str.find("Content-Length: 4") != std::string::npos);
     EXPECT_TRUE(response_str.find("Test") != std::string::npos);
+    const auto head = to_string(response, false);
+    EXPECT_TRUE(head.ends_with("\r\n\r\n"));
+    EXPECT_TRUE(head.find("Content-Length: 4") != std::string::npos);
 }
 
 void test_http_response_status_codes() {
@@ -198,6 +224,7 @@ int main() {
     std::cout << "Running tests..." << std::endl;
 
     // HTTP Parser Tests
+    test_two_messages_at_every_split();
     test_http_parser_full_request();
     test_http_parser_partial_body();
     test_http_parser_invalid_start_line();
@@ -216,5 +243,5 @@ int main() {
 
     std::cout << "All tests have finished. There were "
                 << err << " errors." << std::endl;
-    return 0;
+    return err == 0 ? 0 : 1;
 }
