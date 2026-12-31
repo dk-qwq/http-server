@@ -28,6 +28,7 @@ public:
     const HttpRequest& request() const;
 
     void reset();
+    void advance();
 private:
     ParseState state_;
 

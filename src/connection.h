@@ -17,7 +17,9 @@ enum class ConnectionState {
 class Connection{
 public:
     explicit Connection(int fd, RequestHandler request_handler, ConnectionState state = ConnectionState::Reading);
-    ~Connection() = default;
+    ~Connection();
+    Connection(const Connection&) = delete;
+    Connection& operator=(const Connection&) = delete;
 
     int fd() const;
 
@@ -34,6 +36,8 @@ public:
     // ConnectionState state();
 
 private:
+    void prepare_response();
+    bool close_after_write_ = false;
     int fd_;
     
     char read_buffer_[kMaxBufferSize];
