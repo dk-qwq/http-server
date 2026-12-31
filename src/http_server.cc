@@ -20,9 +20,7 @@ HttpServer::HttpServer(const std::string& host, const std::uint16_t& port)
     :running_(false),
     host_(host),
     port_(port),
-    server_fd_(-1),
-    rng_(std::chrono::steady_clock::now().time_since_epoch().count()),
-    sleep_times_(10, 100) {
+    server_fd_(-1) {
 
 }
 
@@ -58,14 +56,17 @@ void HttpServer::Start() {
 }
 
 void HttpServer::Stop(){
-    running_ = false;
+    if(!running_.exchange(false)) return;
     listener_thread_.join();
 
     for(int i = 0; i < kThreadPollSize; i++) {
         epoll_thread_[i].join();
         close(epoll_fd_[i]);
     }
+    // All producers and borrowers have stopped, including idle clients.
+    clients_.clear();
     close(server_fd_);
+    server_fd_ = -1;
 }
 
 void HttpServer::SetUpEpoll() {
@@ -86,11 +87,11 @@ void HttpServer::Listen() {
     while(running_) {
         if(!active) {
             std::this_thread::sleep_for(
-                std::chrono::microseconds(sleep_times_(rng_))
+                std::chrono::microseconds(100)
             );
         }
 
-        client_fd = accept(server_fd_, nullptr, nullptr);
+        client_fd = accept4(server_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if(client_fd == -1) {
             active = false;
             continue;
@@ -107,9 +108,14 @@ void HttpServer::Listen() {
             }
         );
 
-        Connection* connection_ptr = connection.get();
-        ControlEpollEvent(epoll_fd_[next_worker_index], EPOLL_CTL_ADD, client_fd, EPOLLIN, connection_ptr);
-        connection.release();
+        {
+            std::lock_guard lock(clients_mutex_);
+            clients_.emplace(client_fd, std::move(connection));
+            if(!ControlEpollEvent(epoll_fd_[next_worker_index], EPOLL_CTL_ADD, client_fd, EPOLLIN)) {
+                clients_.erase(client_fd);
+                continue;
+            }
+        }
 
         next_worker_index++;
         if(next_worker_index == kThreadPollSize) next_worker_index = 0;
@@ -119,58 +125,46 @@ void HttpServer::Listen() {
 
 void HttpServer::ProcessEvent(int worker_id) {
     int epoll_fd = epoll_fd_[worker_id];
-    bool active = true;
     epoll_event* events = events_[worker_id];
 
-
     while(running_) {
-        if(!active) {
-            std::this_thread::sleep_for(
-                std::chrono::microseconds(sleep_times_(rng_))
-            );
-        }
-        int nfds = epoll_wait(epoll_fd, events, kMaxEvents, 0);
-
-        if(nfds <= 0) {
-            active = false;
-            continue;
-        }
-
+        int nfds = epoll_wait(epoll_fd, events, kMaxEvents, 20);
         for(int i = 0; i < nfds; i++) {
-            epoll_event *current_events = &events[i];
-
-            Connection* ptr = reinterpret_cast<Connection *>(current_events->data.ptr);
-            std::unique_ptr<Connection> connection(ptr);
-
-            if(current_events->events == EPOLLHUP ||
-                current_events->events == EPOLLERR) {
-                ControlEpollEvent(epoll_fd, EPOLL_CTL_DEL, connection->fd());
-                close(connection->fd());
-            } else if(current_events->events == EPOLLIN || current_events->events == EPOLLOUT) {
-                HandlerEpollEvent(epoll_fd, current_events->events, std::move(connection));
+            Connection* connection;
+            {
+                std::lock_guard lock(clients_mutex_);
+                auto it = clients_.find(events[i].data.fd);
+                if(it == clients_.end()) continue;
+                connection = it->second.get();
+            }
+            auto flags = events[i].events;
+            if(flags & (EPOLLHUP | EPOLLERR)) {
+                connection->handler_close();
             } else {
-                ControlEpollEvent(epoll_fd, EPOLL_CTL_DEL, connection->fd());
-                close(connection->fd());
+                HandlerEpollEvent(epoll_fd, flags, connection);
+            }
+            if(connection->Closing()) {
+                int fd = connection->fd();
+                ControlEpollEvent(epoll_fd, EPOLL_CTL_DEL, fd);
+                std::lock_guard lock(clients_mutex_);
+                clients_.erase(fd);
             }
         }
-
-        active = true;
     }
 }
 
-
-void HttpServer::HandlerEpollEvent(int epoll_fd, std::uint32_t event, std::unique_ptr<Connection> connection) {
+void HttpServer::HandlerEpollEvent(int epoll_fd, std::uint32_t event, Connection* connection) {
     // only EPOLLIN / EPOLLOUT
     int fd = connection->fd();
 
     try{
-        if(event == EPOLLIN) {
+        if(event & EPOLLIN) {
             if(connection->Reading() != true) {
                 throw std::logic_error("ConnectionState is not in expectation");
             }
             connection->handler_read();
         }
-        if(event == EPOLLOUT) {
+        else if(event & EPOLLOUT) {
             if(connection->Writing() != true) {
                 throw std::logic_error("ConnectionState is not in expectation");
             }
@@ -181,32 +175,21 @@ void HttpServer::HandlerEpollEvent(int epoll_fd, std::uint32_t event, std::uniqu
         connection->handler_close();
     }
 
-    if(connection->Closing()) {
-        ControlEpollEvent(epoll_fd, EPOLL_CTL_DEL, fd);
-    }
-    else if(connection->Reading()) {
-        ControlEpollEvent(epoll_fd, EPOLL_CTL_MOD, fd, EPOLLIN, connection.release());
-    }
-    else if(connection->Writing()) {
-        ControlEpollEvent(epoll_fd, EPOLL_CTL_MOD, fd, EPOLLOUT, connection.release());
+    if(connection->Closing()) return;
+    auto interest = connection->Reading() ? EPOLLIN : EPOLLOUT;
+    if(!ControlEpollEvent(epoll_fd, EPOLL_CTL_MOD, fd, interest)) {
+        connection->handler_close();
     }
 }
 
-void HttpServer::ControlEpollEvent(int epoll_fd, int op, int fd, std::uint32_t event, void* data) {
-    if(op == EPOLL_CTL_DEL) {
-        if(epoll_ctl(epoll_fd, op, fd, nullptr) < 0) {
-            throw std::runtime_error("Failed to remove fd");
-        }
-    } else {
-        epoll_event ev;
-        ev.events = event;
-        ev.data.ptr = data;
-        if(epoll_ctl(epoll_fd, op, fd, &ev) < 0) {
-            throw std::runtime_error("Failed to deal epoll ctl");
-        }
-    }
+bool HttpServer::ControlEpollEvent(int epoll_fd, int op, int fd, std::uint32_t event) {
+    epoll_event ev{};
+    ev.events = event;
+    ev.data.fd = fd;
+    if(epoll_ctl(epoll_fd, op, fd, op == EPOLL_CTL_DEL ? nullptr : &ev) == 0) return true;
+    std::cerr << "epoll_ctl failed for fd " << fd << std::endl;
+    return false;
 }
-
 
 HttpResponse HttpServer::HandlerHttpRequest(const HttpRequest& request) {
     auto it = request_handlers_.find(request.uri());

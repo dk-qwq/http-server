@@ -1,4 +1,5 @@
 #include <iostream>
+#include <ctime>
 #include <string>
 #include <sstream>
 
@@ -19,6 +20,8 @@ int main() {
         HttpResponse response(HttpStatusCode::Ok);
         response.SetHeader("Content-Type", "text/html");
         std::time_t now = std::time(nullptr);
+        char timestamp[26]{};
+        ctime_r(&now, timestamp);
         std::ostringstream oss;
         oss << "<!DOCTYPE html>\r\n"
             << "<html lang=\"en\">\r\n"
@@ -29,7 +32,7 @@ int main() {
             << "</head>\r\n"
             << "<body>\r\n"
             << "    <h1>This is the time page</h1>\r\n"
-            << "    <p>Current server time is: " << std::ctime(&now) << "</p>\r\n"
+            << "    <p>Current server time is: " << timestamp << "</p>\r\n"
             << "    <a href=\"/\">Go to Home</a>\r\n"
             << "</body>\r\n"
             << "</html>\r\n";

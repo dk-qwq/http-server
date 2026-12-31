@@ -153,7 +153,7 @@ std::string to_string(const HttpStatusCode& status_code) {
     }
 }
 
-std::string to_string(const HttpResponse& response) {
+std::string to_string(const HttpResponse& response, bool include_body) {
     std::ostringstream oss;
     oss << to_string(response.version()) << ' '
         << static_cast<int>(response.status_code()) << ' '
@@ -162,7 +162,7 @@ std::string to_string(const HttpResponse& response) {
         oss << key << ": " << value << "\r\n";
     }
     oss << "\r\n";
-    oss << response.content();
+    if(include_body) oss << response.content();
     return oss.str();
 }
 

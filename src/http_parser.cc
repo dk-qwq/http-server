@@ -1,6 +1,8 @@
 #include "http_parser.h"
 
 #include <sstream>
+#include <algorithm>
+#include <charconv>
 
 HttpParser::HttpParser()
     :state_(ParseState::REQUEST_LINE),
@@ -40,6 +42,15 @@ const HttpRequest& HttpParser::request() const {
 
 void HttpParser::reset() {
     *this = HttpParser();
+}
+
+// A single recv may already contain the next message or part of it.
+void HttpParser::advance() {
+    std::string pending;
+    pending.swap(buffer);
+    reset();
+    buffer.swap(pending);
+    parse();
 }
 
 bool HttpParser::parse_request_line() {
@@ -87,31 +98,40 @@ bool HttpParser::parse_headers() {
     std::istringstream iss;
 
     iss.str(headers);
+    bool have_length = false;
     while(std::getline(iss, line)) {
-        size_t colon_pos = line.find(": ");
-        if(colon_pos == std::string::npos) {
-            continue;
-        }
-        key = line.substr(0, colon_pos);
-        value = line.substr(colon_pos + 2);
-        
-        auto is_space = [](char c) {
-            return std::isspace(c);
-        };
-        std::erase_if(key, is_space);
-        std::erase_if(value, is_space);
-
-        request_.SetHeader(key, value);
-    }
-
-    std::string content_length_str = request_.header("Content-Length");
-    if(!content_length_str.empty()) {
-        try {
-            content_length_ = std::stoul(content_length_str);
-        } catch(const std::exception& e) {
+        auto colon = line.find(':');
+        if(colon == std::string::npos || colon == 0) {
             state_ = ParseState::ERROR;
             return false;
         }
+        key = line.substr(0, colon);
+        value = line.substr(colon + 1);
+        value.erase(0, value.find_first_not_of(" \t"));
+        value.erase(value.find_last_not_of(" \t\r") + 1);
+        std::string lower = key;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char ch){ return std::tolower(ch); });
+        if(lower == "transfer-encoding") {
+            // This server only implements fixed-length framing.
+            state_ = ParseState::ERROR;
+            return false;
+        }
+        if(lower == "content-length") {
+            const char* end = value.data() + value.size();
+            const auto n = std::from_chars(value.data(), end, content_length_);
+            if(have_length || n.ec != std::errc{} || n.ptr != end) {
+                state_ = ParseState::ERROR;
+                return false;
+            }
+            have_length = true;
+            key = "Content-Length";
+        } else if(lower == "connection") {
+            key = "Connection";
+            auto previous = request_.header(key);
+            if(!previous.empty()) value = previous + "," + value;
+        }
+        request_.SetHeader(key, value);
     }
 
     return true;

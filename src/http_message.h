@@ -152,6 +152,6 @@ private:
 // HttpRequest string_to_request(const std::string& request_string);
 
 std::string to_string(const HttpStatusCode& status_code);
-std::string to_string(const HttpResponse& response);
+std::string to_string(const HttpResponse& response, bool include_body = true);
 std::string to_string(const HttpRequest& request);
 
